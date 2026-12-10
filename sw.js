@@ -1,69 +1,71 @@
-// sw.js - M3U Editor (Dynamic Version)
+// sw.js - M3U Editor
+const CACHE_NAME = 'm3u-editor-v4';
 
-const CACHE_NAME = 'm3u-editor-dynamic-v9';
-
-// نخزن الملفات المحلية الأساسية فقط لضمان التثبيت السريع والناجح
-const urlsToCache = [
+const APP_SHELL_URLS = [
   './',
   'index.html',
-  'manifest.json'
+  'manifest.json',
+  'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.13/hls.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/plyr/3.7.8/plyr.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/plyr/3.7.8/plyr.min.css'
 ];
 
-self.addEventListener('install', event => {
-  self.skipWaiting(); // تفعيل التحديث فوراً
+self.addEventListener('install', (event) => {
+  self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then(cache => {
-        console.log('Service Worker: Caching critical files');
-        return cache.addAll(urlsToCache);
-      })
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.all(APP_SHELL_URLS.map((url) => cache.add(url).catch(() => {})))
+    )
   );
 });
 
-self.addEventListener('activate', event => {
-  const cacheWhitelist = [CACHE_NAME];
+self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then(cacheNames => {
-      return Promise.all(
-        cacheNames.map(cacheName => {
-          if (cacheWhitelist.indexOf(cacheName) === -1) {
-            return caches.delete(cacheName); // تنظيف الكاش القديم
-          }
+    caches.keys()
+      .then((names) => Promise.all(names.filter((n) => n !== CACHE_NAME).map((n) => caches.delete(n))))
+      .then(() => self.clients.claim())
+  );
+});
+
+// Only static files are cached. Streams, playlists and the proxy always use the network.
+const isCacheable = (request) => {
+  if (request.method !== 'GET' || request.headers.has('range')) return false;
+  const url = new URL(request.url);
+  if (url.pathname === '/proxy' || url.searchParams.has('url')) return false;
+  if (/\.(m3u8?|ts|aac|mp3|m4s|mp4|mkv|flv)$/i.test(url.pathname)) return false;
+  if (['audio', 'video', 'track'].includes(request.destination)) return false;
+  return true;
+};
+
+self.addEventListener('fetch', (event) => {
+  const { request } = event;
+
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          const copy = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          return response;
         })
-      );
-    }).then(() => self.clients.claim())
-  );
-});
+        .catch(() => caches.match(request))
+    );
+    return;
+  }
 
-self.addEventListener('fetch', event => {
+  if (!isCacheable(request)) return;
+
   event.respondWith(
-    caches.match(event.request)
-      .then(cachedResponse => {
-        // 1. إذا الملف موجود في الكاش (سواء كان html أو مكتبة خارجية)، ارجعه فوراً
-        if (cachedResponse) {
-          return cachedResponse;
+    caches.match(request).then((cached) =>
+      cached ||
+      fetch(request).then((response) => {
+        if (response.ok || response.type === 'opaque') {
+          const copy = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
         }
-
-        // 2. إذا لم يكن موجوداً، اطلبه من الشبكة
-        return fetch(event.request).then(networkResponse => {
-          // التحقق من صحة الاستجابة
-          // نسمح بـ 'cors' و 'basic' لأنك تستخدم مكتبات خارجية
-          if (!networkResponse || networkResponse.status !== 200 || (networkResponse.type !== 'basic' && networkResponse.type !== 'cors')) {
-            return networkResponse;
-          }
-
-          // 3. تخزين النسخة الجديدة في الكاش للمستقبل
-          const responseToCache = networkResponse.clone();
-          caches.open(CACHE_NAME).then(cache => {
-            // نتأكد من عدم تخزين طلبات غير مدعومة (مثل بث الفيديو المباشر الطويل جداً أو POST)
-            // لكن نخزن ملفات JS/CSS الخارجية
-            if (event.request.method === 'GET' && !event.request.url.startsWith('chrome-extension')) {
-                cache.put(event.request, responseToCache);
-            }
-          });
-
-          return networkResponse;
-        });
+        return response;
       })
+    )
   );
 });
